@@ -1,60 +1,24 @@
 """Select entities for ReadyNAS integration."""
 
-import logging
-from datetime import timedelta
-
 from homeassistant.components.select import SelectEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity import DeviceInfo, EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
-from homeassistant.helpers.update_coordinator import (
-    CoordinatorEntity,
-    DataUpdateCoordinator,
-    UpdateFailed,
-)
+from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN
-
-_LOGGER = logging.getLogger(__name__)
-
+from .pyreadynas import ReadyNASAPIError
 
 async def async_setup_entry(
     hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback
 ):
-    """Set up ReadyNAS sensors."""
-    api = hass.data[DOMAIN][entry.entry_id]
-    host = entry.data["host"]
-
-    # Create coordinator with same SSL settings as initial setup
-    coordinator = DataUpdateCoordinator(
-        hass,
-        _LOGGER,
-        name=f"ReadyNAS {host}",
-        update_method=lambda: async_update_data(hass, entry, api),
-        update_interval=timedelta(seconds=30),
-    )
-
-    await coordinator.async_config_entry_first_refresh()
-    device_info = {
-        "identifiers": {(DOMAIN, f"readynas_{host}")},
-        "name": f"ReadyNAS ({host})",
-        "manufacturer": "NETGEAR",
-        "model": "ReadyNAS",
-    }
-    async_add_entities([ReadyNASFanMode(coordinator, entry, api, device_info)], True)
-
-
-async def async_update_data(hass: HomeAssistant, entry: ConfigEntry, api):
-    """Fetch fan mode and report failed polls to the coordinator."""
-    try:
-        fan_mode = await api.get_fan_mode()
-        # Some models do not expose a configurable fan mode.
-        return {"fan_mode": None if fan_mode == "unknown" else fan_mode}
-    except UpdateFailed:
-        raise
-    except Exception as err:
-        raise UpdateFailed(f"Failed to fetch ReadyNAS fan mode: {err}") from err
+    """Set up the fan select using the shared coordinator."""
+    coordinator = hass.data[DOMAIN][entry.entry_id]
+    async_add_entities([
+        ReadyNASFanMode(coordinator, entry, coordinator.api, coordinator.device_info)
+    ])
 
 
 class ReadyNASFanMode(CoordinatorEntity, SelectEntity):
@@ -74,6 +38,11 @@ class ReadyNASFanMode(CoordinatorEntity, SelectEntity):
         self._attr_device_info = DeviceInfo(**device_info) if device_info else None
 
     @property
+    def available(self):
+        """Only offer fan control when the NAS reports a supported mode."""
+        return super().available and self.current_option in self.options
+
+    @property
     def current_option(self) -> str | None:
         """Return the current fan mode."""
         if self.coordinator.data is None:
@@ -82,5 +51,8 @@ class ReadyNASFanMode(CoordinatorEntity, SelectEntity):
 
     async def async_select_option(self, option: str) -> None:
         """Change the fan mode."""
-        await self._api.set_fan_mode(option)
+        try:
+            await self._api.set_fan_mode(option)
+        except ReadyNASAPIError as err:
+            raise HomeAssistantError(str(err)) from err
         await self.coordinator.async_request_refresh()
