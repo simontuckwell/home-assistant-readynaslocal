@@ -49,9 +49,8 @@ async def async_update_data(hass: HomeAssistant, entry: ConfigEntry, api):
     """Fetch fan mode and report failed polls to the coordinator."""
     try:
         fan_mode = await api.get_fan_mode()
-        if fan_mode == "unknown":
-            raise UpdateFailed("No fan mode received")
-        return {"fan_mode": fan_mode}
+        # Some models do not expose a configurable fan mode.
+        return {"fan_mode": None if fan_mode == "unknown" else fan_mode}
     except UpdateFailed:
         raise
     except Exception as err:
