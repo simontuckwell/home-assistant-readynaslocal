@@ -13,7 +13,7 @@ A Home Assistant custom integration for NETGEAR ReadyNAS devices. Control and mo
 - Monitor disk status and temperature
 - Track volume health and usage
 - View system information (CPU temperature, fan speed)
-- Shutdown capability via service call
+- Shutdown and Wake-on-LAN buttons
 - Real-time status updates
 - SSL support with verification options
 
@@ -57,7 +57,25 @@ The integration needs the following information:
   - RAID configuration
 
 ### Buttons
-- Shutdown: Safely power off your ReadyNAS
+- Shutdown: Safely power off your ReadyNAS (available while online)
+- Wake on LAN: Send a magic packet to each discovered network interface
+
+#### Wake-on-LAN
+
+Enable Wake-on-LAN on your ReadyNAS (if supported by its model and firmware).
+The NAS must remain connected to mains power and the wired network after shutdown.
+Home Assistant and the NAS should be on the same broadcast network. The integration
+uses Home Assistant's built-in `wake_on_lan.send_magic_packet` action with its default
+broadcast address and UDP port 9; no separate Wake-on-LAN setup is needed.
+
+Existing installations must successfully contact each NAS at least once after updating
+so its MAC addresses can be cached. New entries learn the addresses during setup.
+The button is unavailable until at least one valid MAC is known. Addresses are retained
+across reloads and Home Assistant restarts, and missing MAC responses do not clear them.
+For a NAS with several interfaces, one packet is sent to each unique valid unicast MAC.
+The button remains available while the NAS is offline, and pressing it sends a request
+rather than confirming that the NAS has started. The polling coordinator will restore
+monitoring once the NAS responds. No packets are sent automatically at startup.
 
 ## Support
 

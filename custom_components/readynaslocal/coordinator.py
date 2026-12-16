@@ -9,6 +9,7 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 
 from .const import DOMAIN
 from .pyreadynas import ReadyNASAPI, ReadyNASAPIError
+from .wol import CONF_WAKE_MAC_ADDRESSES, normalise_mac_addresses
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -27,6 +28,9 @@ class ReadyNASCoordinator(DataUpdateCoordinator):
         self.api = api
         self.data = {}
         self.last_update_success = False
+        self.wake_mac_addresses = normalise_mac_addresses(
+            entry.data.get(CONF_WAKE_MAC_ADDRESSES)
+        )
 
     async def _async_update_data(self):
         """Fetch a single snapshot for every entity on this NAS."""
@@ -39,11 +43,31 @@ class ReadyNASCoordinator(DataUpdateCoordinator):
                 data["volumes"][0].get("health", "unknown")
                 if data["volumes"] else None
             )
+            # Persist identity before the optional fan request: a slow fan
+            # endpoint must not prevent learning a valid MAC address.
+            self._remember_mac_addresses(data)
             fan_mode = await self.api.get_fan_mode()
             data["fan_mode"] = None if fan_mode == "unknown" else fan_mode
             return data
         except ReadyNASAPIError as err:
             raise UpdateFailed(str(err)) from err
+
+    def _remember_mac_addresses(self, data):
+        """Remember the last valid interface list across restarts.
+
+        Config entry data owns the device identity; update only on change.
+        Missing/invalid responses must never erase the known wake targets.
+        """
+        addresses = normalise_mac_addresses(
+            (data.get("os_data") or {}).get("mac_address")
+        )
+        if not addresses or addresses == self.wake_mac_addresses:
+            return
+        entry = self.config_entry
+        self.hass.config_entries.async_update_entry(
+            entry, data={**entry.data, CONF_WAKE_MAC_ADDRESSES: list(addresses)}
+        )
+        self.wake_mac_addresses = addresses
 
     @property
     def device_info(self):

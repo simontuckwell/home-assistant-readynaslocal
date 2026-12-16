@@ -6,6 +6,7 @@ from homeassistant.const import CONF_HOST, CONF_PASSWORD, CONF_SSL, CONF_USERNAM
 
 from .const import DOMAIN  # Add DOMAIN import
 from .pyreadynas import ReadyNASAPI, ReadyNASAPIError
+from .wol import CONF_WAKE_MAC_ADDRESSES, normalise_mac_addresses
 
 
 class ReadyNASConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
@@ -66,8 +67,14 @@ class ReadyNASConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             await self.async_set_unique_id(f"readynas_{user_input[CONF_HOST]}")
             self._abort_if_unique_id_configured()
 
+            addresses = normalise_mac_addresses(
+                (data.get("os_data") or {}).get("mac_address")
+            )
+            entry_data = dict(user_input)
+            if addresses:
+                entry_data[CONF_WAKE_MAC_ADDRESSES] = list(addresses)
             return self.async_create_entry(
-                title=f"ReadyNAS ({user_input[CONF_HOST]})", data=user_input
+                title=f"ReadyNAS ({user_input[CONF_HOST]})", data=entry_data
             )
 
         except Exception:

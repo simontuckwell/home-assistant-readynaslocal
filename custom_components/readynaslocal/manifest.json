@@ -3,7 +3,7 @@
   "name": "ReadyNAS",
   "codeowners": ["@jasonwragg"],
   "config_flow": true,
-  "dependencies": [],
+  "dependencies": ["wake_on_lan"],
   "documentation": "https://github.com/jasonwragg/home-assistant-readynaslocal",
   "integration_type": "device",
   "iot_class": "local_polling",

@@ -21,7 +21,10 @@ async def async_setup_entry(
 ) -> None:
     """Set up ReadyNAS button based on a config entry."""
     coordinator = hass.data[DOMAIN][entry.entry_id]
-    async_add_entities([ReadyNASShutdownButton(coordinator, entry)])
+    async_add_entities([
+        ReadyNASShutdownButton(coordinator, entry),
+        ReadyNASWakeButton(coordinator, entry),
+    ])
 
 
 class ReadyNASShutdownButton(CoordinatorEntity, ButtonEntity):
@@ -44,3 +47,41 @@ class ReadyNASShutdownButton(CoordinatorEntity, ButtonEntity):
             await self._api.shutdown_nas()
         except ReadyNASAPIError as err:
             raise HomeAssistantError(str(err)) from err
+
+
+class ReadyNASWakeButton(CoordinatorEntity, ButtonEntity):
+    """Wake a NAS using the last known network interface addresses."""
+
+    _attr_entity_category = EntityCategory.CONFIG
+    _attr_has_entity_name = True
+    _attr_name = "Wake on LAN"
+    _attr_icon = "mdi:power-on"
+
+    def __init__(self, coordinator, entry) -> None:
+        super().__init__(coordinator)
+        self._attr_unique_id = f"readynas_{entry.data['host']}_wake_on_lan"
+        self._attr_device_info = coordinator.device_info
+
+    @property
+    def available(self) -> bool:
+        """Wake must remain possible even when regular polling fails."""
+        return bool(self.coordinator.wake_mac_addresses)
+
+    async def async_press(self) -> None:
+        """Send a magic packet to every known valid interface."""
+        addresses = self.coordinator.wake_mac_addresses
+        if not addresses:
+            raise HomeAssistantError("No known MAC address; connect the NAS first")
+        failures = []
+        for mac in addresses:
+            try:
+                await self.hass.services.async_call(
+                    "wake_on_lan",
+                    "send_magic_packet",
+                    {"mac": mac},
+                    blocking=True,
+                )
+            except (HomeAssistantError, OSError) as err:
+                failures.append(err)
+        if len(failures) == len(addresses):
+            raise HomeAssistantError("Could not send Wake-on-LAN packets") from failures[0]

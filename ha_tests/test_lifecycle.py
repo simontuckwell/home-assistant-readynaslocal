@@ -5,10 +5,11 @@ from unittest.mock import AsyncMock, patch
 
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.helpers import entity_registry as er
-from pytest_homeassistant.common import MockConfigEntry
+from pytest_homeassistant.common import MockConfigEntry, async_mock_service
 
 from custom_components.readynaslocal.const import DOMAIN
 from custom_components.readynaslocal.pyreadynas import ReadyNASAPIError
+from custom_components.readynaslocal.wol import CONF_WAKE_MAC_ADDRESSES
 
 
 def snapshot(disks=1):
@@ -65,6 +66,11 @@ async def test_offline_setup_and_recovery(hass):
             shutdown = registry.async_get_entity_id(
                 "button", DOMAIN, "readynas_nas.test_shutdown"
             )
+            wake = registry.async_get_entity_id(
+                "button", DOMAIN, "readynas_nas.test_wake_on_lan"
+            )
+            assert wake
+            assert hass.states.get(wake).state == "unavailable"
             assert cpu and shutdown
             assert hass.states.get(cpu).state == "unavailable"
             assert hass.states.get(shutdown).state == "unavailable"
@@ -106,6 +112,8 @@ async def test_offline_setup_and_recovery(hass):
             await coordinator.async_refresh()
             assert hass.states.get(cpu).state == "unavailable"
             assert hass.states.get(disk).state == "unavailable"
+            assert hass.states.get(wake).state != "unavailable"
+            assert hass.states.get(shutdown).state == "unavailable"
 
             api.get_health_info.side_effect = None
             api.get_health_info.return_value = snapshot(disks=2)
@@ -122,3 +130,68 @@ async def test_offline_setup_and_recovery(hass):
             assert entry.entry_id not in hass.data[DOMAIN]
         finally:
             release.set()
+
+
+async def test_wake_on_lan_persists_across_reload(hass):
+    """Wake an offline NAS after rediscovering and persisting its interfaces."""
+    entry = MockConfigEntry(
+        domain=DOMAIN, title="ReadyNAS Wake Test",
+        data={"host": "wake.test", "username": "admin", "password": "test"},
+    )
+    entry.add_to_hass(hass)
+    with patch("custom_components.readynaslocal.ReadyNASAPI") as api_class:
+        api = api_class.return_value
+        data = snapshot()
+        data["os_data"]["mac_address"] = (
+            "00:11:22:33:44:55, 02-AA-BB-CC-DD-EE, "
+            "001122334455, Unknown, FF:FF:FF:FF:FF:FF"
+        )
+        api.get_health_info = AsyncMock(return_value=data)
+        api.get_fan_mode = AsyncMock(return_value="balanced")
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+        coordinator = hass.data[DOMAIN][entry.entry_id]
+        # Background refresh may already have completed; wait for the result.
+        for _ in range(20):
+            if coordinator.last_update_success:
+                break
+            await asyncio.sleep(0)
+        await hass.async_block_till_done()
+        expected = ["00:11:22:33:44:55", "02:aa:bb:cc:dd:ee"]
+        assert entry.data[CONF_WAKE_MAC_ADDRESSES] == expected
+        assert entry.data["host"] == "wake.test"
+        assert entry.data["password"] == "test"
+
+        registry = er.async_get(hass)
+        wake = registry.async_get_entity_id(
+            "button", DOMAIN, "readynas_wake.test_wake_on_lan"
+        )
+        shutdown = registry.async_get_entity_id(
+            "button", DOMAIN, "readynas_wake.test_shutdown"
+        )
+        assert wake and shutdown
+
+        # An invalid MAC report must not wipe the cached interfaces.
+        data = snapshot()
+        data["os_data"]["mac_address"] = "Unknown"
+        api.get_health_info.return_value = data
+        await coordinator.async_refresh()
+        assert entry.data[CONF_WAKE_MAC_ADDRESSES] == expected
+
+        # Rebuild the runtime coordinator while the NAS is offline.
+        api.get_health_info.side_effect = ReadyNASAPIError("offline")
+        assert await hass.config_entries.async_reload(entry.entry_id)
+        await hass.async_block_till_done()
+        replacement = hass.data[DOMAIN][entry.entry_id]
+        assert replacement is not coordinator
+        assert replacement.wake_mac_addresses == tuple(expected)
+        assert hass.states.get(wake).state != "unavailable"
+        assert hass.states.get(shutdown).state == "unavailable"
+
+        # Exercise the real button service but intercept the network action.
+        calls = async_mock_service(hass, "wake_on_lan", "send_magic_packet")
+        await hass.services.async_call(
+            "button", "press", {"entity_id": wake}, blocking=True
+        )
+        assert [call.data["mac"] for call in calls] == expected
+        assert await hass.config_entries.async_unload(entry.entry_id)
