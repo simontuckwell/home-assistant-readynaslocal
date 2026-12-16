@@ -59,7 +59,8 @@ async def async_update_data(hass: HomeAssistant, entry: ConfigEntry, api):
     try:
         volumes = await api.get_volume_info()
         if not volumes:
-            raise UpdateFailed("No volume health information received")
+            # A reachable NAS may have no configured volumes.
+            return None
         return {"health": volumes[0].get("health", "unknown"), "volumes": volumes}
     except UpdateFailed:
         raise
