@@ -14,6 +14,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import (
     CoordinatorEntity,
     DataUpdateCoordinator,
+    UpdateFailed,
 )
 
 from .const import DOMAIN
@@ -54,34 +55,16 @@ async def async_setup_entry(
 
 
 async def async_update_data(hass: HomeAssistant, entry: ConfigEntry, api):
-    """Fetch data from API."""
+    """Fetch volume health and report failed polls to the coordinator."""
     try:
-        # Ensure API is using correct SSL settings from config entry
-        api.use_ssl = entry.data.get("use_ssl", True)
-        api.protocol = "https" if api.use_ssl else "http"
-        api.url = f"{api.protocol}://{api.host}/dbbroker"
-        api.admin_url = f"{api.protocol}://{api.host}/admin/"
-
-        # Get the health info
-        health_info = await api.get_volume_info()
-        _LOGGER.debug("Health info received: %s", health_info)  # Add debug logging
-
-        if health_info and isinstance(health_info, list) and health_info:
-            # Get the first volume's health status
-            volume = health_info[0]  # Get first volume
-            data = {
-                "health": volume.get("health", "unknown"),
-                "volumes": health_info,  # Include the full volumes list
-            }
-            _LOGGER.debug("Returning data: %s", data)  # Add debug logging
-            return data
-
-        _LOGGER.warning("No health info received from API")  # Add warning logging
-        return None
-
+        volumes = await api.get_volume_info()
+        if not volumes:
+            raise UpdateFailed("No volume health information received")
+        return {"health": volumes[0].get("health", "unknown"), "volumes": volumes}
+    except UpdateFailed:
+        raise
     except Exception as err:
-        _LOGGER.error("Error updating ReadyNAS data: %s", err)
-        return None
+        raise UpdateFailed(f"Failed to fetch ReadyNAS volume health: {err}") from err
 
 
 class ReadyNASVolumeLowSpaceSensor(CoordinatorEntity, BinarySensorEntity):
