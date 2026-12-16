@@ -1,8 +1,5 @@
 """Binary sensors for ReadyNAS integration."""
 
-import logging
-from datetime import timedelta
-
 from homeassistant.components.binary_sensor import (
     BinarySensorDeviceClass,
     BinarySensorEntity,
@@ -11,61 +8,21 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity import DeviceInfo, EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
-from homeassistant.helpers.update_coordinator import (
-    CoordinatorEntity,
-    DataUpdateCoordinator,
-    UpdateFailed,
-)
+from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN
-
-_LOGGER = logging.getLogger(__name__)
-
 
 async def async_setup_entry(
     hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback
 ):
-    """Set up ReadyNAS binary sensors."""
-    api = hass.data[DOMAIN][entry.entry_id]
-    host = entry.data["host"]
-
-    # Create coordinator with same SSL settings as initial setup
-    coordinator = DataUpdateCoordinator(
-        hass,
-        _LOGGER,
-        name=f"ReadyNAS {host}",
-        update_method=lambda: async_update_data(hass, entry, api),
-        update_interval=timedelta(seconds=30),
-    )
-
-    await coordinator.async_config_entry_first_refresh()
-    device_info = {
-        "identifiers": {(DOMAIN, f"readynas_{host}")},
-        "name": f"ReadyNAS ({host})",
-        "manufacturer": "NETGEAR",
-        "model": "ReadyNAS",
-    }
-    async_add_entities([ReadyNASHealthSensor(coordinator, entry, device_info)], True)
-    async_add_entities(
-        [ReadyNASVolumeLowSpaceSensor(coordinator, entry, device_info)], True
-    )
-    async_add_entities(
-        [ReadyNASResilverInProgressSensor(coordinator, entry, device_info)], True
-    )
-
-
-async def async_update_data(hass: HomeAssistant, entry: ConfigEntry, api):
-    """Fetch volume health and report failed polls to the coordinator."""
-    try:
-        volumes = await api.get_volume_info()
-        if not volumes:
-            # A reachable NAS may have no configured volumes.
-            return None
-        return {"health": volumes[0].get("health", "unknown"), "volumes": volumes}
-    except UpdateFailed:
-        raise
-    except Exception as err:
-        raise UpdateFailed(f"Failed to fetch ReadyNAS volume health: {err}") from err
+    """Set up ReadyNAS binary sensors using the shared coordinator."""
+    coordinator = hass.data[DOMAIN][entry.entry_id]
+    info = coordinator.device_info
+    async_add_entities([
+        ReadyNASHealthSensor(coordinator, entry, info),
+        ReadyNASVolumeLowSpaceSensor(coordinator, entry, info),
+        ReadyNASResilverInProgressSensor(coordinator, entry, info),
+    ])
 
 
 class ReadyNASVolumeLowSpaceSensor(CoordinatorEntity, BinarySensorEntity):

@@ -1,7 +1,7 @@
 """Sensors for ReadyNAS integration."""
 
 import logging
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 
 from homeassistant.components.sensor import (
     SensorDeviceClass,
@@ -10,15 +10,13 @@ from homeassistant.components.sensor import (
 )
 from homeassistant.const import PERCENTAGE, UnitOfTime
 from homeassistant.config_entries import ConfigEntry  # Add this import
-from homeassistant.core import HomeAssistant  # Add this import
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity import (
     DeviceInfo,
     EntityCategory,  # Add this import at the top
 )
-from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .const import DOMAIN  # Add DOMAIN import
-from .pyreadynas import ReadyNASAPI
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -26,46 +24,60 @@ _LOGGER = logging.getLogger(__name__)
 async def async_setup_entry(
     hass: HomeAssistant, entry: ConfigEntry, async_add_entities
 ):
-    """Set up ReadyNAS sensors."""
-    api = hass.data[DOMAIN][entry.entry_id]
-    host = entry.data["host"]
+    """Register static sensors now and discover other sensors on successful polls."""
+    coordinator = hass.data[DOMAIN][entry.entry_id]
+    device_info = coordinator.device_info
+    async_add_entities([
+        ReadyNASSensor(coordinator, "cpu_temp", "CPU Temperature", "°C", device_info),
+        ReadyNASSensor(coordinator, "fan_speed", "Fan Speed", "RPM", device_info),
+    ])
 
-    # Create coordinator with same SSL settings as initial setup
-    coordinator = DataUpdateCoordinator(
-        hass,
-        _LOGGER,
-        name=f"ReadyNAS {host}",
-        update_method=lambda: async_update_data(hass, entry, api),
-        update_interval=timedelta(seconds=30),
-    )
+    known_ids = set()
+    last_topology = None
 
-    await coordinator.async_config_entry_first_refresh()
-
-    entities = []
-    device_info = {
-        "identifiers": {(DOMAIN, f"readynas_{host}")},
-        "name": f"ReadyNAS ({host})",
-        "manufacturer": "NETGEAR",
-        "model": coordinator.data.get("os_data", {}).get("model", "ReadyNAS"),
-        "sw_version": coordinator.data.get("os_data", {}).get("firmware_version"),
-        "serial_number": coordinator.data.get("os_data", {}).get("serial_number"),
-    }
-
-    # Add basic sensors
-    entities.append(
-        ReadyNASSensor(coordinator, "cpu_temp", "CPU Temperature", "°C", device_info)
-    )
-    entities.append(
-        ReadyNASSensor(
-            coordinator=coordinator,
-            sensor_key="fan_speed",
-            name="Fan Speed",
-            unit="RPM",  # Changed to RPM
-            device_info=device_info,
+    @callback
+    def discover():
+        nonlocal last_topology
+        if not coordinator.last_update_success or not coordinator.data:
+            return
+        data = coordinator.data
+        os_data = data.get("os_data") or {}
+        topology = (
+            tuple(os_data),
+            len((os_data.get("mac_address") or "").split(",")),
+            len(data.get("disks", [])),
+            tuple(
+                (v["name"], v.get("resilver_progress") is not None,
+                 v.get("resilver_time_remaining_min") is not None)
+                for v in data.get("volumes", [])
+            ),
+            os_data.get("model"),
+            os_data.get("firmware_version"),
+            os_data.get("serial_number"),
         )
-    )
+        if topology == last_topology:
+            return
+        last_topology = topology
+        new_entities = [
+            entity for entity in _discover_entities(coordinator)
+            if entity.unique_id not in known_ids
+        ]
+        if new_entities:
+            known_ids.update(entity.unique_id for entity in new_entities)
+            async_add_entities(new_entities)
+
+    # Keep discovery alive even if all regular entities have been disabled.
+    # The config entry removes this listener on unload.
+    entry.async_on_unload(coordinator.async_add_listener(discover))
+    discover()
+
+
+def _discover_entities(coordinator):
+    """Construct entities for the reported NAS topology using the original IDs."""
+    entities = []
+    device_info = coordinator.device_info
     # Add the os info sensors
-    for os_key, os_value in coordinator.data.get("os_data", {}).items():
+    for os_key, os_value in (coordinator.data.get("os_data") or {}).items():
         if os_key == "mac_address":
             # Split multiple MAC addresses
             mac_addresses = os_value.split(",") if os_value else []
@@ -169,21 +181,7 @@ async def async_setup_entry(
                     device_info=device_info,
                 )
             )
-    _LOGGER.info(f"🚀 Registering {len(entities)} sensors for {host}")
-    async_add_entities(entities, True)
-
-
-async def async_update_data(hass: HomeAssistant, entry: ConfigEntry, api: ReadyNASAPI):
-    """Fetch data from API and let the coordinator report availability."""
-    try:
-        data = await api.get_health_info()
-        if not data:
-            raise UpdateFailed("Empty response from ReadyNAS")
-        return data
-    except UpdateFailed:
-        raise
-    except Exception as err:
-        raise UpdateFailed(f"Failed to fetch ReadyNAS data: {err}") from err
+    return entities
 
 
 class ReadyNASDiskSensor(SensorEntity):
@@ -208,22 +206,18 @@ class ReadyNASDiskSensor(SensorEntity):
     @property
     def native_value(self):
         """Return the state of the disk."""
-        if not self.coordinator.data or self.disk_index >= len(
-            self.coordinator.data["disks"]
-        ):
+        if not self.coordinator.data or self.disk_index >= len(self.coordinator.data.get("disks", [])):
             return None
         return self.coordinator.data["disks"][self.disk_index]["status"]
 
     @property
     def extra_state_attributes(self):
         """Return the state attributes."""
-        if not self.coordinator.data or self.disk_index >= len(
-            self.coordinator.data["disks"]
-        ):
+        if not self.coordinator.data or self.disk_index >= len(self.coordinator.data.get("disks", [])):
             return {}
 
         disk_data = self.coordinator.data["disks"][self.disk_index]
-        capacity_gb = disk_data.get("capacity", 0) / (1024 * 1024 * 1024)  # bytes to GB
+        capacity_gb = (disk_data.get("capacity") or 0) / (1024 * 1024 * 1024)  # bytes to GB
 
         # Convert to TB if over 1024 GB
         if capacity_gb > 1024:
@@ -307,7 +301,6 @@ class ReadyNASSensor(SensorEntity):
     def native_value(self):
         """Return the sensor value."""
         if not self.coordinator.data:
-            _LOGGER.warning("⚠️ Warning: No data available for {self._attr_name}")
             return None
 
         # ✅ Handle disk sensors separately
@@ -316,7 +309,7 @@ class ReadyNASSensor(SensorEntity):
             disk_index = int(parts[1])
             disk_param = parts[2]
 
-            if disk_index < len(self.coordinator.data["disks"]):
+            if disk_index < len(self.coordinator.data.get("disks", [])):
                 disk_data = self.coordinator.data["disks"][disk_index]
 
                 if disk_param in disk_data:
@@ -357,9 +350,6 @@ class ReadyNASSensor(SensorEntity):
             )
             return None
 
-        _LOGGER.info(
-            "✅ Sensor `{self.sensor_key}` updated: {self.coordinator.data[self.sensor_key]}"
-        )
         return self.coordinator.data[self.sensor_key]
 
     async def async_added_to_hass(self):
@@ -512,7 +502,7 @@ class ReadyNASSystemOSInfoSensor(SensorEntity):
                 # Extract index from sensor_key (mac_address_1 -> 1)
                 index = int(self.sensor_key.split("_")[-1]) - 1
                 # Split MAC addresses and get the one at index
-                mac_addresses = os_data.get("mac_address", "").split(",")
+                mac_addresses = (os_data.get("mac_address") or "").split(",")
                 return (
                     mac_addresses[index].strip() if index < len(mac_addresses) else None
                 )
@@ -530,12 +520,15 @@ class ReadyNASSystemOSInfoSensor(SensorEntity):
     def extra_state_attributes(self):
         """Return additional attributes."""
         if self.sensor_key == "uptime":
-            uptime_seconds = self.coordinator.data.get("os_data", {}).get("uptime")
+            uptime_seconds = (self.coordinator.data.get("os_data") or {}).get("uptime")
             if uptime_seconds:
                 # Calculate boot timestamp by subtracting uptime from current time
                 current_time = datetime.now(timezone.utc)
-                boot_timestamp = current_time.timestamp() - float(uptime_seconds)
-                boot_time = datetime.fromtimestamp(boot_timestamp, timezone.utc)
+                try:
+                    boot_timestamp = current_time.timestamp() - float(uptime_seconds)
+                    boot_time = datetime.fromtimestamp(boot_timestamp, timezone.utc)
+                except (ValueError, TypeError, OverflowError, OSError):
+                    return None
 
                 return {
                     "boot_time": boot_time.isoformat(),
