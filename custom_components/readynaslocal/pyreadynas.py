@@ -1,13 +1,28 @@
+"""Asynchronous client for the ReadyNAS management API."""
+
 import asyncio
 import base64
 import logging
 import re
-import ssl
+import time
 import xml.etree.ElementTree as ET
 
 import aiohttp
 
 _LOGGER = logging.getLogger(__name__)
+
+REQUEST_TIMEOUT = 10
+MIN_BACKOFF = 30
+MAX_BACKOFF = 300
+AUTH_BACKOFF = 300
+
+
+class ReadyNASAPIError(Exception):
+    """The NAS could not complete an API request."""
+
+    def __init__(self, message, *, auth_failure=False):
+        super().__init__(message)
+        self.auth_failure = auth_failure
 
 
 class ReadyNASAPI:
@@ -18,128 +33,145 @@ class ReadyNASAPI:
         self.password = password
         self.use_ssl = use_ssl
         self.ignore_ssl_errors = ignore_ssl_errors
-
-        # Store protocol for consistent use
-        self.protocol = "https" if self.use_ssl else "http"
-        self.url = f"{self.protocol}://{self.host}/dbbroker"
-        self.admin_url = f"{self.protocol}://{self.host}/admin/"
+        self.protocol = "https" if use_ssl else "http"
+        self.url = f"{self.protocol}://{host}/dbbroker"
+        self.admin_url = f"{self.protocol}://{host}/admin/"
         self.csrf_token = None
-        self.session = None
-        self._error_counts = {}
-        self._suppressed_errors = set()
+        self._cookie_jar = None
+        self._request_lock = asyncio.Lock()
+        self._failure_count = 0
+        self._retry_at = 0.0
 
-    def _reset_error_counter(self, key):
-        """Reset tracking for a throttled log message."""
-        if key in self._error_counts:
-            self._error_counts.pop(key, None)
-        self._suppressed_errors.discard(key)
-
-    def _log_throttled(self, key, level, message, threshold=2):
-        """Log a message only after it has occurred `threshold` times."""
-        count = self._error_counts.get(key, 0) + 1
-        self._error_counts[key] = count
-
-        if count < threshold:
-            if key not in self._suppressed_errors:
-                _LOGGER.debug(
-                    "Suppressing %s until it occurs %s times: %s",
-                    key,
-                    threshold,
-                    message,
-                )
-                self._suppressed_errors.add(key)
-            return
-
-        _LOGGER.log(level, message)
-
-    async def _encode_credentials(self):
-        """Encode username and password for Basic Authentication."""
+    @property
+    def _authorization(self):
         credentials = f"{self.username}:{self.password}"
-        return base64.b64encode(credentials.encode()).decode()
+        return f"Basic {base64.b64encode(credentials.encode()).decode()}"
 
-    async def _get_csrf_token(self):
-        """Fetch CSRF token asynchronously."""
-        _LOGGER.debug("🔍 Fetching CSRF token...")
+    def _invalidate_auth(self):
+        """Discard the entire authentication context, not just the token."""
+        self.csrf_token = None
+        if self._cookie_jar is not None:
+            self._cookie_jar.clear()
 
+    def _record_failure(self, error):
+        """Suppress requests from every poller until the NAS can be retried."""
+        self._invalidate_auth()
+        self._failure_count += 1
+        delay = min(MAX_BACKOFF, MIN_BACKOFF * 2 ** min(self._failure_count - 1, 4))
+        if error.auth_failure:
+            delay = max(delay, AUTH_BACKOFF)
+        self._retry_at = time.monotonic() + delay
+        if self._failure_count == 1:
+            _LOGGER.warning(
+                "ReadyNAS %s unavailable: %s; retrying with backoff",
+                self.host,
+                error,
+            )
+        else:
+            _LOGGER.debug("ReadyNAS %s still unavailable: %s", self.host, error)
+
+    async def _get_csrf_token(self, session):
+        """Get a token using the same cookie jar as subsequent API requests."""
         headers = {
-            "Authorization": f"Basic {await self._encode_credentials()}",
+            "Authorization": self._authorization,
             "User-Agent": "HomeAssistant-ReadyNAS",
         }
-
-        ssl_context = ssl.SSLContext()
-        if self.ignore_ssl_errors:
-            ssl_context.check_hostname = False
-            ssl_context.verify_mode = ssl.CERT_NONE
-
-        async with aiohttp.ClientSession() as session:
-            try:
-                async with session.get(
-                    self.admin_url, headers=headers, ssl=ssl_context
-                ) as response:
-                    if response.status == 401:
-                        self._log_throttled(
-                            "csrf_unauthorized",
-                            logging.ERROR,
-                            "❌ 401 Unauthorized - Check username/password.",
-                        )
-                        return None
-
-                    response_text = await response.text()
-
-                    match = re.search(
-                        r'csrfInsert\("csrfpId", "([^"]+)"\);', response_text
-                    )
-                    if match:
-                        self.csrf_token = match.group(1)
-                        self._reset_error_counter("csrf_not_found")
-                        self._reset_error_counter("csrf_fetch_failure")
-                        self._reset_error_counter("csrf_fetch_exception")
-                        self._reset_error_counter("csrf_unauthorized")
-                        # print(f"✅ CSRF Token Retrieved: {self.csrf_token}")
-                        return self.csrf_token
-                    else:
-                        self._log_throttled(
-                            "csrf_not_found",
-                            logging.ERROR,
-                            "❌ CSRF token not found in response!",
-                        )
-                        return None
-            except aiohttp.ClientError as e:
-                self._log_throttled(
-                    "csrf_fetch_exception",
-                    logging.ERROR,
-                    f"❌ Error fetching CSRF token: {e}",
+        async with session.get(
+            self.admin_url, headers=headers, ssl=not self.ignore_ssl_errors
+        ) as response:
+            if response.status in (401, 403, 423, 429):
+                raise ReadyNASAPIError(
+                    f"Admin authentication rejected (HTTP {response.status})",
+                    auth_failure=True,
                 )
-                return None
+            if response.status != 200:
+                raise ReadyNASAPIError(f"Admin page returned HTTP {response.status}")
+            match = re.search(
+                r'csrfInsert\("csrfpId",\s*"([^"]+)"\);', await response.text()
+            )
+            if not match:
+                raise ReadyNASAPIError("CSRF token not found", auth_failure=True)
+            self.csrf_token = match.group(1)
+
+    async def _request(self, xml_payload, *, write=False):
+        """Serialize API calls, recover expired authentication and back off offline.
+
+        Read requests may be retried once after explicit token rejection.
+        Never automatically replay a command that changes NAS state.
+        """
+        async with self._request_lock:
+            if time.monotonic() < self._retry_at:
+                raise ReadyNASAPIError("NAS temporarily unavailable (retry backoff)")
+
+            # ReadyNAS is a local appliance and may be configured by IP address.
+            # Retain cookies between requests, but close all sockets after each call.
+            if self._cookie_jar is None:
+                self._cookie_jar = aiohttp.CookieJar(unsafe=True)
+
+            try:
+                async with aiohttp.ClientSession(
+                    cookie_jar=self._cookie_jar,
+                    timeout=aiohttp.ClientTimeout(total=REQUEST_TIMEOUT),
+                ) as session:
+                    for attempt in range(2):
+                        if not self.csrf_token:
+                            await self._get_csrf_token(session)
+                        headers = {
+                            "X-Requested-With": "XMLHttpRequest",
+                            "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+                            "Authorization": self._authorization,
+                            "csrfpId": self.csrf_token,
+                        }
+                        async with session.post(
+                            self.url,
+                            headers=headers,
+                            data=xml_payload,
+                            ssl=not self.ignore_ssl_errors,
+                            allow_redirects=False,
+                        ) as response:
+                            if response.status in (401, 403):
+                                self._invalidate_auth()
+                                if not write and attempt == 0:
+                                    continue
+                                raise ReadyNASAPIError(
+                                    f"API authentication rejected (HTTP {response.status})",
+                                    auth_failure=True,
+                                )
+                            if response.status != 200:
+                                raise ReadyNASAPIError(
+                                    f"API returned HTTP {response.status}",
+                                    auth_failure=response.status in (423, 429),
+                                )
+                            body = await response.text()
+                            if not write:
+                                try:
+                                    ET.fromstring(body)
+                                except ET.ParseError as err:
+                                    raise ReadyNASAPIError(
+                                        "Empty or invalid XML response from NAS"
+                                    ) from err
+                        if self._failure_count:
+                            _LOGGER.info("ReadyNAS %s is responding again", self.host)
+                        self._failure_count = 0
+                        self._retry_at = 0.0
+                        return body
+            except (aiohttp.ClientError, asyncio.TimeoutError) as err:
+                error = ReadyNASAPIError(f"Connection failed: {type(err).__name__}")
+                self._record_failure(error)
+                raise error from err
+            except ReadyNASAPIError as err:
+                self._record_failure(err)
+                raise
 
     async def get_health_info(self):
-        """Retrieve system health info asynchronously."""
-        _LOGGER.debug("🚀 DEBUG: Entering `get_health_info()` function")
-
-        # Get basic health info first
-        health_data = {}
-
-        # Get disk and system info
-        basic_health = await self._get_basic_health()
-        if basic_health:
-            health_data.update(basic_health)
-
-        # Get volume info
+        """Retrieve system health, volume and OS data."""
+        health_data = await self._get_basic_health() or {}
         volume_data = await self.get_volume_info()
-        if volume_data:
-            _LOGGER.debug(f"📊 Volume data retrieved: {volume_data}")
+        if volume_data is not None:
             health_data["volumes"] = volume_data
-        else:
-            _LOGGER.error("❌ No volume data retrieved!")
-
-        # Get OS Data
         os_data = await self.get_os_info()
         if os_data:
-            _LOGGER.debug(f"📊 OS_Data data retrieved: {os_data}")
             health_data["os_data"] = os_data
-        else:
-            _LOGGER.error("❌ No os_data data retrieved!")
-
         return health_data
 
     async def parse_health_info(self, xml_data):
@@ -178,71 +210,8 @@ class ReadyNASAPI:
 
     async def get_os_info(self):
         """Get OS data from the NAS."""
-        _LOGGER.debug("🚀 DEBUG: Entering `get_os_info()` function")
-
-        if not self.csrf_token:
-            _LOGGER.debug("🔍 No CSRF token found, fetching a new one...")
-            if not await self._get_csrf_token():
-                self._log_throttled(
-                    "csrf_fetch_failure",
-                    logging.ERROR,
-                    "❌ Failed to get CSRF token",
-                )
-
-        headers = {
-            "X-Requested-With": "XMLHttpRequest",
-            "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
-            "Authorization": f"Basic {await self._encode_credentials()}",
-            "csrfpId": self.csrf_token,
-        }
-
         xml_payload = """<?xml version="1.0" encoding="UTF-8"?>             <xs:nml xmlns:xs="http://www.netgear.com/protocol/transaction/NMLSchema-0.9" xmlns="urn:netgear:nas:readynasd" src="dpv_1740683609000" dst="nas">                <xs:transaction id="njl_id_265">                    <xs:get id="njl_id_264" resource-id="SystemInfo" resource-type="SystemInfo"></xs:get>                </xs:transaction>            </xs:nml>"""
-
-        ssl_context = ssl.SSLContext()
-        if self.ignore_ssl_errors:
-            ssl_context.check_hostname = False
-            ssl_context.verify_mode = ssl.CERT_NONE
-
-        async with aiohttp.ClientSession() as session:
-            try:
-                _LOGGER.debug(f"🌐 Making request to URL: {self.url}")
-                async with session.post(
-                    self.url,
-                    headers=headers,
-                    data=xml_payload,
-                    ssl=ssl_context,
-                    timeout=30,
-                ) as response:
-                    _LOGGER.debug(f"📡 Response status: {response.status}")
-
-                    # Add 403 handling
-                    if response.status in (401, 403):
-                        _LOGGER.error(
-                            f"❌ {response.status} Error - Session/CSRF expired, retrying..."
-                        )
-                        self.csrf_token = None
-
-                    response_text = await response.text()
-                    if not response_text or response_text.isspace():
-                        _LOGGER.error("❌ Empty response received!")
-
-                    _LOGGER.debug(f"📜 Full XML Response: {response_text}")
-
-                    try:
-                        data = await self.parse_os_info(response_text)
-                        if data:
-                            return data
-                    except ET.ParseError as e:
-                        _LOGGER.error(f"❌ XML parsing error: {e}")
-                        _LOGGER.error(
-                            f"❌ Problematic XML content: {response_text[:200]}..."
-                        )
-
-            except aiohttp.ClientError as e:
-                _LOGGER.error(f"❌ Error fetching ReadyNAS health info: {e}")
-
-        _LOGGER.error("❌ All retry attempts failed")
-        return None
+        return await self.parse_os_info(await self._request(xml_payload))
 
     async def parse_os_info(self, xml_data):
         """Parse ReadyNAS XML OS data and extract key metrics asynchronously."""
@@ -264,184 +233,23 @@ class ReadyNASAPI:
 
     async def _get_basic_health(self):
         """Get basic health information from the NAS."""
-        _LOGGER.debug("🚀 DEBUG: Entering `_get_basic_health()` function")
-        # print(f"🌐 Using {self.protocol.upper()} protocol")
-
-        # Add retry logic
-        retries = 3
-        while retries > 0:
-            if not self.csrf_token:
-                _LOGGER.debug("🔍 No CSRF token found, fetching a new one...")
-                if not await self._get_csrf_token():
-                    self._log_throttled(
-                        "csrf_fetch_failure",
-                        logging.ERROR,
-                        "❌ Failed to get CSRF token",
-                    )
-                    retries -= 1
-                    continue
-
-            headers = {
-                "X-Requested-With": "XMLHttpRequest",
-                "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
-                "Authorization": f"Basic {await self._encode_credentials()}",
-                "csrfpId": self.csrf_token,
-            }
-
-            xml_payload = """<?xml version="1.0" encoding="UTF-8"?>
+        xml_payload = """<?xml version="1.0" encoding="UTF-8"?>
             <xs:nml xmlns:xs="http://www.netgear.com/protocol/transaction/NMLSchema-0.9" xmlns="urn:netgear:nas:readynasd" src="dpv_1739644512000" dst="nas">
                 <xs:transaction id="njl_id_2912">
                     <xs:get id="njl_id_2911" resource-id="HealthInfo" resource-type="Health_Collection" />
                 </xs:transaction>
             </xs:nml>"""
+        return await self.parse_health_info(await self._request(xml_payload))
 
-            ssl_context = ssl.SSLContext()
-            if self.ignore_ssl_errors:
-                ssl_context.check_hostname = False
-                ssl_context.verify_mode = ssl.CERT_NONE
-
-            async with aiohttp.ClientSession() as session:
-                try:
-                    _LOGGER.debug(f"🌐 Making request to URL: {self.url}")
-                    async with session.post(
-                        self.url,
-                        headers=headers,
-                        data=xml_payload,
-                        ssl=ssl_context,
-                        timeout=30,
-                    ) as response:
-                        _LOGGER.debug(f"📡 Response status: {response.status}")
-
-                        # Add 403 handling
-                        if response.status in (401, 403):
-                            _LOGGER.error(
-                                f"❌ {response.status} Error - Session/CSRF expired, retrying..."
-                            )
-                            self.csrf_token = None
-                            retries -= 1
-                            continue
-                        response_text = await response.text()
-                        if not response_text or response_text.isspace():
-                            _LOGGER.error("❌ Empty response received!")
-                            retries -= 1
-                            await asyncio.sleep(1)  # Wait before retry
-                            continue
-
-                        _LOGGER.debug(f"📜 Full XML Response: {response_text}")
-
-                        try:
-                            data = await self.parse_health_info(response_text)
-                            if data:
-                                return data
-                        except ET.ParseError as e:
-                            _LOGGER.error(f"❌ XML parsing error: {e}")
-                            _LOGGER.error(
-                                f"❌ Problematic XML content: {response_text[:200]}..."
-                            )
-
-                    retries -= 1
-                    await asyncio.sleep(1)  # Wait before retry
-
-                except aiohttp.ClientError as e:
-                    _LOGGER.error(f"❌ Error fetching ReadyNAS health info: {e}")
-                    retries -= 1
-                    await asyncio.sleep(1)  # Wait before retry
-                    continue
-
-            _LOGGER.error(f"⚠️ Retry attempt {3 - retries} failed")
-
-        _LOGGER.error("❌ All retry attempts failed")
-        return None
-
-    # Add this method to the ReadyNASAPI class
     async def get_volume_info(self):
         """Retrieve volume info asynchronously."""
-        _LOGGER.debug("🚀 DEBUG: Entering `get_volume_info()` function")
-        _LOGGER.debug(f"🌐 Using {self.protocol.upper()} protocol")
-
-        retries = 3
-        while retries > 0:
-            if not self.csrf_token:
-                _LOGGER.info("🔍 No CSRF token found, fetching a new one...")
-                if not await self._get_csrf_token():
-                    self._log_throttled(
-                        "csrf_fetch_failure",
-                        logging.ERROR,
-                        "❌ Failed to get CSRF token",
-                    )
-                    retries -= 1
-                    continue
-
-            headers = {
-                "X-Requested-With": "XMLHttpRequest",
-                "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
-                "Authorization": f"Basic {await self._encode_credentials()}",
-                "csrfpId": self.csrf_token,
-            }
-
-            xml_payload = """<?xml version="1.0" encoding="UTF-8"?>
+        xml_payload = """<?xml version="1.0" encoding="UTF-8"?>
             <xs:nml xmlns:xs="http://www.netgear.com/protocol/transaction/NMLSchema-0.9" xmlns="urn:netgear:nas:readynasd" src="dpv_1740071202000" dst="nas">
                 <xs:transaction id="njl_id_281">
                     <xs:get id="njl_id_280" resource-id="Volumes" resource-type="Volume_Collection"/>
                 </xs:transaction>
             </xs:nml>"""
-
-            ssl_context = ssl.SSLContext()
-            if self.ignore_ssl_errors:
-                ssl_context.check_hostname = False
-                ssl_context.verify_mode = ssl.CERT_NONE
-
-            async with aiohttp.ClientSession() as session:
-                try:
-                    _LOGGER.debug(f"🌐 Making request to URL: {self.url}")
-                    async with session.post(
-                        self.url,
-                        headers=headers,
-                        data=xml_payload,
-                        ssl=ssl_context,
-                        timeout=30,
-                    ) as response:
-                        _LOGGER.debug(f"📡 Response status: {response.status}")
-
-                        # Add 403 handling
-                        if response.status in (401, 403):
-                            _LOGGER.error(
-                                f"❌ {response.status} Error - Session/CSRF expired, retrying..."
-                            )
-                            self.csrf_token = None
-                            retries -= 1
-                            continue
-
-                        response_text = await response.text()
-                        if not response_text or response_text.isspace():
-                            _LOGGER.error("❌ Empty response received!")
-                            retries -= 1
-                            await asyncio.sleep(1)
-                            continue
-
-                        _LOGGER.debug(f"📜 Full XML Response: {response_text}")
-
-                        try:
-                            data = await self.parse_volume_info(response_text)
-                            if data:
-                                return data
-                        except ET.ParseError as e:
-                            _LOGGER.error(f"❌ XML parsing error: {e}")
-                            _LOGGER.error(
-                                f"❌ Problematic XML content: {response_text[:200]}..."
-                            )
-
-                    retries -= 1
-                    await asyncio.sleep(1)
-
-                except aiohttp.ClientError as e:
-                    _LOGGER.error(f"❌ Error fetching ReadyNAS volume info: {e}")
-                    retries -= 1
-                    await asyncio.sleep(1)
-                    continue
-
-        _LOGGER.error("❌ All retry attempts failed")
-        return None
+        return await self.parse_volume_info(await self._request(xml_payload))
 
     async def parse_volume_info(self, xml_data):
         """Parse ReadyNAS XML volume data and extract metrics asynchronously."""
@@ -506,20 +314,7 @@ class ReadyNASAPI:
         return volumes
 
     async def shutdown_nas(self):
-        """Shutdown the NAS system."""
-        _LOGGER.debug("🚀 DEBUG: Entering `shutdown_nas()` function")
-
-        if not self.csrf_token:
-            _LOGGER.debug("🔍 No CSRF token found, fetching a new one...")
-            await self._get_csrf_token()
-
-        headers = {
-            "X-Requested-With": "XMLHttpRequest",
-            "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
-            "Authorization": f"Basic {await self._encode_credentials()}",
-            "csrfpId": self.csrf_token,
-        }
-
+        """Shutdown the NAS system without automatically replaying the command."""
         xml_payload = """<?xml version="1.0" encoding="UTF-8"?>
         <xs:nml xmlns:xs="http://www.netgear.com/protocol/transaction/NMLSchema-0.9" xmlns="urn:netgear:nas:readynasd" src="dpv_1584484996000" dst="nas">
             <xs:transaction id="njl_id_1628">
@@ -528,155 +323,31 @@ class ReadyNASAPI:
                 </xs:custom>
             </xs:transaction>
         </xs:nml>"""
-
-        ssl_context = ssl.SSLContext()
-        if self.ignore_ssl_errors:
-            ssl_context.check_hostname = False
-            ssl_context.verify_mode = ssl.CERT_NONE
-
-        async with aiohttp.ClientSession() as session:
-            try:
-                async with session.post(
-                    self.url, headers=headers, data=xml_payload, ssl=ssl_context
-                ) as response:
-                    if response.status == 401:
-                        _LOGGER.error(
-                            "❌ 401 Unauthorized - Session expired, retrying..."
-                        )
-                        await self._get_csrf_token()
-                        return False
-
-                    if response.status == 200:
-                        _LOGGER.info("✅ Shutdown command sent successfully")
-                        return True
-                    else:
-                        _LOGGER.error(
-                            f"❌ Failed to send shutdown command. Status: {response.status}"
-                        )
-                        return False
-
-            except aiohttp.ClientError as e:
-                _LOGGER.error(f"❌ Error sending shutdown command: {e}")
-                return False
+        await self._request(xml_payload, write=True)
+        return True
 
     async def get_fan_mode(self):
         """Get current fan mode."""
-        _LOGGER.debug("🚀 DEBUG: Entering `get_fan_mode()` function")
-
-        # Add retry logic
-        retries = 3
-        while retries > 0:
-            if not self.csrf_token:
-                _LOGGER.debug("🔍 No CSRF token found, fetching a new one...")
-                if not await self._get_csrf_token():
-                    self._log_throttled(
-                        "csrf_fetch_failure",
-                        logging.ERROR,
-                        "❌ Failed to get CSRF token",
-                    )
-                    retries -= 1
-                    continue
-
-            xml_payload = """<?xml version="1.0" encoding="UTF-8"?>
+        xml_payload = """<?xml version="1.0" encoding="UTF-8"?>
                 <xs:nml xmlns:xs="http://www.netgear.com/protocol/transaction/NMLSchema-0.9" xmlns="urn:netgear:nas:readynasd" src="dpv_1740323925000" dst="nas">
                     <xs:transaction id="njl_id_2153">
                         <xs:get id="njl_id_2152" resource-id="FanConfig" resource-type="System">
                     </xs:get>
                     </xs:transaction>
                 </xs:nml>"""
-
-            headers = {
-                "X-Requested-With": "XMLHttpRequest",
-                "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
-                "Authorization": f"Basic {await self._encode_credentials()}",
-                "csrfpId": self.csrf_token,
-            }
-
-            ssl_context = ssl.SSLContext()
-            if self.ignore_ssl_errors:
-                ssl_context.check_hostname = False
-                ssl_context.verify_mode = ssl.CERT_NONE
-
-            try:
-                async with aiohttp.ClientSession() as session:
-                    async with session.post(
-                        self.url,
-                        headers=headers,
-                        data=xml_payload,
-                        ssl=ssl_context,
-                        timeout=30,
-                    ) as response:
-                        _LOGGER.debug(f"📡 Response status: {response.status}")
-
-                        if response.status in (401, 403):
-                            _LOGGER.error(
-                                f"❌ {response.status} Error - Session/CSRF expired, retrying..."
-                            )
-                            self.csrf_token = None
-                            retries -= 1
-                            continue
-
-                        response_text = await response.text()
-                        if not response_text or response_text.isspace():
-                            _LOGGER.error("❌ Empty response received!")
-                            retries -= 1
-                            await asyncio.sleep(1)
-                            continue
-
-                        try:
-                            root = ET.fromstring(response_text)
-                            fan_config = root.find(".//FanConfig")
-                            if fan_config is not None:
-                                return fan_config.get("mode", "unknown")
-                            _LOGGER.error("❌ No fan config found in response")
-                            return "unknown"
-                        except ET.ParseError as e:
-                            _LOGGER.error(f"❌ XML parsing error: {e}")
-                            _LOGGER.debug(
-                                f"📜 Problematic XML content: {response_text[:200]}..."
-                            )
-
-            except aiohttp.ClientError as e:
-                _LOGGER.error(f"❌ Error fetching fan mode: {e}")
-                retries -= 1
-                await asyncio.sleep(1)
-                continue
-
-            retries -= 1
-            await asyncio.sleep(1)
-
-        _LOGGER.error("❌ All retry attempts failed")
-        return "unknown"
+        root = ET.fromstring(await self._request(xml_payload))
+        fan_config = root.find(".//FanConfig")
+        return fan_config.get("mode", "unknown") if fan_config is not None else "unknown"
 
     async def set_fan_mode(self, mode):
         """Set fan mode to cool, balanced, or quiet."""
         if mode not in ["cool", "balanced", "quiet"]:
             raise ValueError("Invalid fan mode. Must be 'cool', 'balanced', or 'quiet'")
-
         xml_payload = f"""<?xml version="1.0" encoding="UTF-8"?>
             <xs:nml xmlns:xs="http://www.netgear.com/protocol/transaction/NMLSchema-0.9" xmlns="urn:netgear:nas:readynasd" src="dpv_1740323925000" dst="nas">
                 <xs:transaction id="njl_id_2347">
                     <xs:set id="njl_id_2346" resource-id="FanConfig" resource-type="System"><FanConfig mode="{mode}"/></xs:set>
                 </xs:transaction>
             </xs:nml>"""
-
-        headers = {
-            "X-Requested-With": "XMLHttpRequest",
-            "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
-            "Authorization": f"Basic {await self._encode_credentials()}",
-            "csrfpId": self.csrf_token,
-        }
-
-        ssl_context = ssl.SSLContext()
-        if self.ignore_ssl_errors:
-            ssl_context.check_hostname = False
-            ssl_context.verify_mode = ssl.CERT_NONE
-
-        async with aiohttp.ClientSession() as session:
-            async with session.post(
-                self.url,
-                headers=headers,
-                data=xml_payload,
-                ssl=ssl_context,
-            ) as response:
-                return response.status == 200
+        await self._request(xml_payload, write=True)
+        return True
