@@ -2,7 +2,7 @@
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_SSL, Platform
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 
 from .const import DOMAIN
 from .coordinator import ReadyNASCoordinator
@@ -22,7 +22,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
     )
     coordinator = ReadyNASCoordinator(hass, entry, api)
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coordinator
-    entry.async_on_unload(lambda: hass.data[DOMAIN].pop(entry.entry_id, None))
+    @callback
+    def remove_coordinator() -> None:
+        """Remove runtime data without returning a coroutine or object."""
+        hass.data[DOMAIN].pop(entry.entry_id, None)
+
+    entry.async_on_unload(remove_coordinator)
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 
