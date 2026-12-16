@@ -5,7 +5,7 @@ from homeassistant import config_entries
 from homeassistant.const import CONF_HOST, CONF_PASSWORD, CONF_SSL, CONF_USERNAME
 
 from .const import DOMAIN  # Add DOMAIN import
-from .pyreadynas import ReadyNASAPI
+from .pyreadynas import ReadyNASAPI, ReadyNASAPIError
 
 
 class ReadyNASConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
@@ -41,7 +41,11 @@ class ReadyNASConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             )
 
             # Test connection
-            if not await api.get_health_info():
+            try:
+                data = await api.get_health_info()
+            except ReadyNASAPIError:
+                data = None
+            if not data:
                 return self.async_show_form(
                     step_id="user",
                     data_schema=vol.Schema(
