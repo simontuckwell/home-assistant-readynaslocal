@@ -11,6 +11,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import (
     CoordinatorEntity,
     DataUpdateCoordinator,
+    UpdateFailed,
 )
 
 from .const import DOMAIN
@@ -45,19 +46,15 @@ async def async_setup_entry(
 
 
 async def async_update_data(hass: HomeAssistant, entry: ConfigEntry, api):
-    """Fetch data from API."""
+    """Fetch fan mode and report failed polls to the coordinator."""
     try:
-        # Ensure API is using correct SSL settings from config entry
-        api.use_ssl = entry.data.get("use_ssl", True)
-        api.protocol = "https" if api.use_ssl else "http"
-        api.url = f"{api.protocol}://{api.host}/dbbroker"
-        api.admin_url = f"{api.protocol}://{api.host}/admin/"
-
         fan_mode = await api.get_fan_mode()
-        return {"fan_mode": fan_mode}
+        # Some models do not expose a configurable fan mode.
+        return {"fan_mode": None if fan_mode == "unknown" else fan_mode}
+    except UpdateFailed:
+        raise
     except Exception as err:
-        _LOGGER.error("Error updating ReadyNAS data: %s", err)
-        return None
+        raise UpdateFailed(f"Failed to fetch ReadyNAS fan mode: {err}") from err
 
 
 class ReadyNASFanMode(CoordinatorEntity, SelectEntity):

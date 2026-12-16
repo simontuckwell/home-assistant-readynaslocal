@@ -1,7 +1,6 @@
 """Sensors for ReadyNAS integration."""
 
 import logging
-import time
 from datetime import datetime, timedelta, timezone
 
 from homeassistant.components.sensor import (
@@ -175,36 +174,16 @@ async def async_setup_entry(
 
 
 async def async_update_data(hass: HomeAssistant, entry: ConfigEntry, api: ReadyNASAPI):
-    """Fetch data from API."""
-    _LOGGER.debug(f"🚀 Starting update for ReadyNAS {entry.data['host']}")
-    start_time = time.time()
-
+    """Fetch data from API and let the coordinator report availability."""
     try:
-        # Ensure API is using correct SSL settings from config entry
-        api.use_ssl = entry.data.get("use_ssl", True)
-        api.protocol = "https" if api.use_ssl else "http"
-        api.url = f"{api.protocol}://{api.host}/dbbroker"
-        api.admin_url = f"{api.protocol}://{api.host}/admin/"
-
         data = await api.get_health_info()
         if not data:
-            _LOGGER.error("No data received from ReadyNAS API")
             raise UpdateFailed("Empty response from ReadyNAS")
-
-        _LOGGER.debug(f"Volume data received: {data.get('volumes', [])}")
-        duration = time.time() - start_time
-        _LOGGER.debug(f"✅ Update completed in {duration:.3f} seconds")
-
-        duration = time.time() - start_time
-        _LOGGER.debug(
-            f"✅ Update completed in {duration:.3f} seconds for {entry.data['host']}"
-        )
         return data
-
+    except UpdateFailed:
+        raise
     except Exception as err:
-        duration = time.time() - start_time
-        _LOGGER.error(f"❌ Update failed for {entry.data['host']}: {str(err)}")
-        raise UpdateFailed(f"Failed to fetch ReadyNAS data: {str(err)}") from err
+        raise UpdateFailed(f"Failed to fetch ReadyNAS data: {err}") from err
 
 
 class ReadyNASDiskSensor(SensorEntity):
