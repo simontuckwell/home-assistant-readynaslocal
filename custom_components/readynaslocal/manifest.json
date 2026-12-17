@@ -8,7 +8,7 @@
   "integration_type": "device",
   "iot_class": "local_polling",
   "issue_tracker": "https://github.com/jasonwragg/home-assistant-readynaslocal/issues",
-  "requirements": ["icmplib==3.0.4"],
+  "requirements": ["icmplib>=3.0.4"],
   "version": "1.3.1"
 }
 
