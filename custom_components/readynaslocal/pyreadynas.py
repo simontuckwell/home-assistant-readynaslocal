@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import logging
+import math
 import re
 import time
 import xml.etree.ElementTree as ET
@@ -15,6 +16,44 @@ REQUEST_TIMEOUT = 10
 MIN_BACKOFF = 30
 MAX_BACKOFF = 300
 AUTH_BACKOFF = 300
+
+
+# ReadyNAS volume sizes are reported in KiB. Home Assistant's GB is decimal.
+_KIB_TO_GB = 1024 / 1_000_000_000
+
+
+def _volume_size_kib(props, field):
+    """Read a nonnegative finite size, without treating missing data as zero."""
+    try:
+        value = float(props.findtext(field))
+    except (TypeError, ValueError):
+        return None
+    return value if math.isfinite(value) and value >= 0 else None
+
+
+def _volume_storage(props):
+    """Calculate consistent occupancy before converting sizes for HA."""
+    capacity = _volume_size_kib(props, "Capacity")
+    free = _volume_size_kib(props, "Free")
+    data_used = _volume_size_kib(props, "DataUsedKB")
+    if capacity is not None and free is not None and free > capacity:
+        # Inconsistent readings must not masquerade as an empty volume.
+        free = None
+    used = capacity - free if capacity is not None and free is not None else None
+    percentage = used / capacity * 100 if used is not None and capacity > 0 else None
+
+    def to_gb(value):
+        return value * _KIB_TO_GB if value is not None else None
+
+    return {
+        "capacity_gb": to_gb(capacity),
+        "free_gb": to_gb(free),
+        "used_gb": to_gb(used),
+        "used_percentage": percentage,
+        # Preserve the separately reported data usage for diagnostics. It may
+        # differ from occupied volume space (snapshots, metadata, allocation).
+        "data_used_gb": to_gb(data_used),
+    }
 
 
 class ReadyNASAPIError(Exception):
@@ -271,17 +310,11 @@ class ReadyNASAPI:
                     "name": props.findtext("Volume_Name", "Unknown"),
                     "raid_level": props.findtext("RAID_Level", "Unknown"),
                     "health": props.findtext("Health", "Unknown"),
-                    "capacity_gb": round(
-                        float(props.findtext("Capacity", "0")) / (1024 * 1024), 2
+                    **_volume_storage(props),
+                    "encryption_enabled": (
+                        (encryption := props.find("Encryption")) is not None
+                        and encryption.get("enabled", "0") == "1"
                     ),
-                    "free_gb": round(
-                        float(props.findtext("Free", "0")) / (1024 * 1024), 2
-                    ),
-                    "used_gb": round(
-                        float(props.findtext("DataUsedKB", "0")) / 1024, 2
-                    ),
-                    "encryption_enabled": props.find("Encryption").get("enabled", "0")
-                    == "1",
                     "auto_expand": props.findtext("AutoExpand", "off") == "on",
                     "quota_enabled": props.findtext("Quota", "off") == "on",
                     "resilver_progress": (
@@ -295,14 +328,6 @@ class ReadyNASAPI:
                         else None
                     ),
                 }
-
-                # Calculate used percentage
-                if volume_data["capacity_gb"] > 0:
-                    volume_data["used_percentage"] = round(
-                        (volume_data["used_gb"] / volume_data["capacity_gb"]) * 100, 1
-                    )
-                else:
-                    volume_data["used_percentage"] = 0
 
                 # Get RAID configuration
                 raid_configs = []
