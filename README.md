@@ -56,6 +56,26 @@ The integration needs the following information:
   - Usage statistics
   - RAID configuration
 
+### Storage accounting
+
+Volume capacity, free space and used space use stable decimal GB (1 GB =
+1,000,000,000 bytes). The ReadyNAS capacity and free fields are interpreted as
+KiB, consistent with the existing parser. Home Assistant can display a
+different unit using its standard entity unit settings. Used space is capacity
+minus free space, and utilisation is used space divided by capacity times 100.
+The separately reported DataUsedKB is exposed as the volume's
+`data_used_gb` diagnostic attribute; it can differ from total occupied space
+because of snapshots, metadata and other filesystem accounting.
+
+Missing, negative, non-finite or contradictory size readings do not produce a
+fabricated utilisation value. A zero-capacity volume has unknown utilisation.
+The existing low-space binary sensor still monitors the first volume and
+triggers above 90%, using the corrected percentage.
+
+When updating from older versions, entity IDs remain unchanged, but recorded
+historical values are not rewritten. Graphs may show a step where the corrected
+units and calculation begin.
+
 ### Power switch
 
 Power is the primary device control. Standard Home Assistant switch actions
