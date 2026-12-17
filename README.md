@@ -13,7 +13,7 @@ A Home Assistant custom integration for NETGEAR ReadyNAS devices. Control and mo
 - Monitor disk status and temperature
 - Track volume health and usage
 - View system information (CPU temperature, fan speed)
-- Shutdown and Wake-on-LAN buttons
+- State-aware Power switch, plus separate Shutdown and Wake-on-LAN buttons
 - Real-time status updates
 - SSL support with verification options
 
@@ -55,6 +55,27 @@ The integration needs the following information:
   - Capacity
   - Usage statistics
   - RAID configuration
+
+### Power switch
+
+Power is the primary device control. Standard Home Assistant switch actions
+turn on, turn off and toggle are supported. Turning on sends Wake-on-LAN;
+turning off requests a graceful shutdown. Existing button entity IDs are
+unchanged; Shutdown uses the power-off icon.
+
+Power shows on when the NAS responds to the API or an ICMP ping. When the API
+cannot be reached, one bounded ping is attempted per existing polling cycle,
+including during API backoff. This allows the switch to show on while the NAS
+is still booting. Shutdown is not available until the API snapshot succeeds.
+Healthy polling does not send additional pings.
+
+Off is inferred only after at least two missed pings spanning at least 60
+seconds following an actual API connection failure. Short interruptions retain
+the last observed state. DNS, permission, authentication and protocol failures
+without positive reachability evidence yield unknown, not off. ICMP-filtered
+networks can make the inferred state inaccurate; reachability is not a
+physical power measurement. The switch is available when a MAC address is
+cached or the NAS is observed on. Commands do not optimistically change state.
 
 ### Buttons
 - Shutdown: Safely power off your ReadyNAS (available while online)
