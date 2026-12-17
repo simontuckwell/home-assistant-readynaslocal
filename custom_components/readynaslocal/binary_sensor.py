@@ -48,10 +48,9 @@ class ReadyNASVolumeLowSpaceSensor(CoordinatorEntity, BinarySensorEntity):
         # Get first volume's data
         if self.coordinator.data["volumes"]:
             volume = self.coordinator.data["volumes"][0]
-            used_percentage = volume.get("used_percentage", 0)
-            used_converted = round(used_percentage / 1000, 1)
-            # Return True if used percentage is above 90%
-            return used_converted > 90 if used_converted is not None else None
+            used_percentage = volume.get("used_percentage")
+            # Preserve the existing first-volume, strictly above 90% policy.
+            return used_percentage > 90 if used_percentage is not None else None
 
         return None
 
@@ -63,9 +62,11 @@ class ReadyNASVolumeLowSpaceSensor(CoordinatorEntity, BinarySensorEntity):
 
         if self.coordinator.data["volumes"]:
             volume = self.coordinator.data["volumes"][0]
+            used = volume.get("used_percentage")
+            free = volume.get("free_gb")
             return {
-                "used_percentage": round(volume.get("used_percentage", 0), 1),
-                "free_gb": round(volume.get("free_gb", 0), 2),
+                "used_percentage": round(used, 1) if used is not None else None,
+                "free_gb": round(free, 2) if free is not None else None,
             }
         return {}
 
