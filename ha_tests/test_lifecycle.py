@@ -15,6 +15,13 @@ from custom_components.readynaslocal.pyreadynas import ReadyNASAPIError
 from custom_components.readynaslocal.wol import CONF_WAKE_MAC_ADDRESSES
 
 
+@pytest.fixture(autouse=True)
+def probe():
+    """Never send actual ICMP traffic in lifecycle tests."""
+    with patch("custom_components.readynaslocal.coordinator.async_probe_host", new_callable=AsyncMock, return_value=False) as mock:
+        yield mock
+
+
 def snapshot(disks=1):
     return {
         "cpu_temp": 42,
@@ -200,8 +207,8 @@ async def test_wake_on_lan_persists_across_reload(hass):
         assert await hass.config_entries.async_unload(entry.entry_id)
 
 
-async def test_power_switch_observed_state_and_commands(hass):
-    """Power is not optimistic, and backoff is not evidence of shutdown."""
+async def test_power_switch_observed_state_and_commands(hass, probe):
+    """Power follows observed reachability, not commands or API readiness."""
     entry = MockConfigEntry(
         domain=DOMAIN, title="ReadyNAS Power Test",
         data={"host": "power.test", "username": "admin", "password": "test",
@@ -243,8 +250,9 @@ async def test_power_switch_observed_state_and_commands(hass):
         assert hass.states.get(wake).attributes["icon"] == "mdi:power-on"
         assert hass.states.get(shutdown).attributes["icon"] == "mdi:power-off"
 
-        # A skipped poll does not count as a failed network attempt.
-        clock.return_value = 90
+        # A skipped API poll still probes ICMP. A short miss must not
+        # prematurely infer off.
+        clock.return_value = 30
         api.get_health_info.side_effect = backoff
         await coordinator.async_refresh()
         assert hass.states.get(power).state == "unknown"
@@ -254,6 +262,7 @@ async def test_power_switch_observed_state_and_commands(hass):
             )
         api.shutdown_nas.assert_not_awaited()
 
+        clock.return_value = 90
         api.get_health_info.side_effect = offline
         await coordinator.async_refresh()
         assert hass.states.get(power).state == "off"
@@ -265,6 +274,19 @@ async def test_power_switch_observed_state_and_commands(hass):
         )
         assert [call.data["mac"] for call in calls] == ["00:11:22:33:44:55"]
         assert hass.states.get(power).state == "off"
+
+        # The network comes up before the management API. Even during
+        # API backoff the Power switch must already show on.
+        probe.return_value = True
+        api.get_health_info.side_effect = backoff
+        await coordinator.async_refresh()
+        assert hass.states.get(power).state == "on"
+        assert hass.states.get(shutdown).state == "unavailable"
+        with pytest.raises(HomeAssistantError):
+            await hass.services.async_call(
+                "switch", "turn_off", {"entity_id": power}, blocking=True
+            )
+        api.shutdown_nas.assert_not_awaited()
 
         api.get_health_info.side_effect = None
         api.get_health_info.return_value = snapshot()
@@ -280,6 +302,7 @@ async def test_power_switch_observed_state_and_commands(hass):
         api.shutdown_nas.assert_awaited_once()
         assert hass.states.get(power).state == "on"
 
+        probe.return_value = False
         clock.return_value = 100
         api.get_health_info.side_effect = offline
         await coordinator.async_refresh()
