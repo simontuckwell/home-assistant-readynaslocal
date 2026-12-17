@@ -20,7 +20,11 @@ async def async_register_card(hass: HomeAssistant) -> None:
 
         # Expose only the bundled JS, never the integration directory.
         await hass.http.async_register_static_paths(
-            [StaticPathConfig(CARD_PATH, str(Path(__file__).parent / "www" / "readynas-card.js"), False)]
+            [
+                StaticPathConfig(
+                    CARD_PATH, str(Path(__file__).parent / "www" / "readynas-card.js"), False
+                )
+            ]
         )
     except Exception:
         _LOGGER.exception("Could not serve the optional ReadyNAS dashboard card")
@@ -39,11 +43,10 @@ async def async_register_card(hass: HomeAssistant) -> None:
             return
 
         # Do not create items until the existing resource store has been loaded.
-        if not resources.loaded:
-            await resources.async_load()
+        await resources.async_get_info()
         for resource in resources.async_items():
             if resource["url"].split("?", 1)[0] == CARD_PATH:
-                if resource["url"] != CARD_URL:
+                if resource["url"] != CARD_URL or resource.get("type") != "module":
                     await resources.async_update_item(
                         resource["id"], {"url": CARD_URL, "res_type": "module"}
                     )
