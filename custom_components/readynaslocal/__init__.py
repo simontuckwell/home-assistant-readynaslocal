@@ -6,9 +6,16 @@ from homeassistant.core import HomeAssistant, callback
 
 from .const import DOMAIN
 from .coordinator import ReadyNASCoordinator
+from .dashboard import async_register_card
 from .pyreadynas import ReadyNASAPI
 
 PLATFORMS = [Platform.BUTTON, Platform.BINARY_SENSOR, Platform.SELECT, Platform.SENSOR, Platform.SWITCH]
+
+
+async def async_setup(hass: HomeAssistant, config: dict) -> bool:
+    """Register the optional dashboard module once, not once per NAS."""
+    await async_register_card(hass)
+    return True
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
