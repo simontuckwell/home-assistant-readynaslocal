@@ -53,4 +53,8 @@ class ReadyNASPowerSwitch(CoordinatorEntity, SwitchEntity):
             raise HomeAssistantError(
                 "ReadyNAS power state is unknown; wait for monitoring to recover"
             )
+        if not self.coordinator.last_update_success:
+            raise HomeAssistantError(
+                "ReadyNAS is reachable but its management API is not ready"
+            )
         await self.coordinator.async_power_off()
