@@ -41,6 +41,71 @@ The integration needs the following information:
 - Password: Admin password
 - SSL Options: Enable/disable SSL verification
 
+## Dashboard card
+
+The bundled ReadyNAS card combines native Home Assistant tiles, a storage gauge
+and a free-space statistics graph. It requires no separate HACS frontend
+installation or Decluttering Card. The card discovers entities by integration
+registry identity and selected device, so renaming entities does not break it.
+It uses existing HA states and statistics; it does not issue requests to the NAS.
+
+After updating the integration, restart Home Assistant and reload the browser.
+In a dashboard's **Add card** dialog, search for **ReadyNAS**, select your device
+and adjust the visual configuration. A full-width card is the default in Sections
+views. Storage-mode Lovelace resources are registered automatically. For YAML
+resource mode (or if automatic registration fails), add the module manually:
+
+```yaml
+lovelace:
+  resource_mode: yaml
+  resources:
+    - url: /readynaslocal/readynas-card.js?v=1
+      type: module
+```
+
+In storage mode the same URL can be added under Settings → Dashboards →
+Resources (enable Advanced Mode in your profile if necessary). Do not add a
+second resource if it is already registered. Use a current Home Assistant
+frontend with native card helpers and form-editor support; older frontend
+versions may require editing the card configuration in YAML.
+
+Minimal card configuration:
+
+```yaml
+type: custom:readynas-card
+device_id: YOUR_DEVICE_REGISTRY_ID
+```
+
+The editor can set the following options (all are optional):
+
+```yaml
+name: ReadyNAS-1
+volume: data
+show_heading: true
+show_power: true
+show_health: true
+show_system: true
+show_storage: true
+show_history: true
+confirm_shutdown: true
+warning_threshold: 80
+critical_threshold: 95
+days_to_show: 90
+```
+
+If volume is omitted, the card prefers the volume named `data`, then the first
+discovered volume in alphabetical order. Enter another exact volume name for
+multi-volume systems. Disabled entities are omitted; newly discovered entities
+appear as the HA registry updates. Existing offline entities remain visible
+with their native unavailable state, and the history graph remains accessible.
+The power icon uses explicit wake/shutdown actions; only shutdown prompts for
+confirmation by default. Tapping the tile body opens more-info, just like other
+HA tiles. The confirmation is a dashboard safeguard, not a restriction on
+service calls or other cards.
+
+If all ReadyNAS entries are removed or the integration is uninstalled, remove
+the ReadyNAS card resource from the dashboard resource list if no longer needed.
+
 ## Entities Created
 
 ### Sensors
