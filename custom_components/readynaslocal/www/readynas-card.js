@@ -261,6 +261,10 @@ class ReadyNASCard extends HTMLElement {
       return;
     }
     this._signature = signature;
+    // A changed device or entity mapping must not leave the previous power
+    // control actionable while asynchronous native card loading is pending.
+    this._child = undefined;
+    this._root.replaceChildren();
     // Do not rebuild the statistics card on unrelated state changes.
     this._build(config, notice, signature);
   }
