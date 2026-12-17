@@ -82,8 +82,10 @@ class TestAPIRecovery(unittest.IsolatedAsyncioTestCase):
         count = self.api_requests
         for method in (self.api.get_os_info, self.api.get_volume_info,
                        self.api.get_fan_mode):
-            with self.assertRaises(ReadyNASAPIError):
+            with self.assertRaises(ReadyNASAPIError) as caught:
                 await method()
+            self.assertTrue(caught.exception.retry_backoff)
+            self.assertFalse(caught.exception.connection_failure)
         self.assertEqual(self.api_requests, count)
         self.api_status = 200
         self.token = "after-outage"
@@ -94,8 +96,10 @@ class TestAPIRecovery(unittest.IsolatedAsyncioTestCase):
 
     async def test_rejected_admin_auth_is_not_retried_immediately(self):
         self.admin_status = 401
-        with self.assertRaises(ReadyNASAPIError):
+        with self.assertRaises(ReadyNASAPIError) as caught:
             await self.api.get_os_info()
+        self.assertTrue(caught.exception.auth_failure)
+        self.assertFalse(caught.exception.connection_failure)
         self.assertGreater(self.api._retry_at - time.monotonic(), 290)
         with self.assertRaises(ReadyNASAPIError):
             await self.api.get_fan_mode()
@@ -112,8 +116,10 @@ class TestAPIRecovery(unittest.IsolatedAsyncioTestCase):
     async def test_timeout_invalidates_auth(self):
         self.response_delay = 0.2
         with patch.object(api_module, "REQUEST_TIMEOUT", 0.05):
-            with self.assertRaises(ReadyNASAPIError):
+            with self.assertRaises(ReadyNASAPIError) as caught:
                 await self.api.get_os_info()
+        self.assertTrue(caught.exception.connection_failure)
+        self.assertFalse(caught.exception.retry_backoff)
         self.assertIsNone(self.api.csrf_token)
         self.assertGreater(self.api._retry_at, time.monotonic())
 

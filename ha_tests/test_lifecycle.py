@@ -1,15 +1,25 @@
 """Test offline setup, automatic recovery and entity identity in Home Assistant."""
 
 import asyncio
+
+import pytest
 from unittest.mock import AsyncMock, patch
 
 from homeassistant.config_entries import ConfigEntryState
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
 from pytest_homeassistant.common import MockConfigEntry, async_mock_service
 
 from custom_components.readynaslocal.const import DOMAIN
 from custom_components.readynaslocal.pyreadynas import ReadyNASAPIError
 from custom_components.readynaslocal.wol import CONF_WAKE_MAC_ADDRESSES
+
+
+@pytest.fixture(autouse=True)
+def probe():
+    """Never send actual ICMP traffic in lifecycle tests."""
+    with patch("custom_components.readynaslocal.coordinator.async_probe_host", new_callable=AsyncMock, return_value=False) as mock:
+        yield mock
 
 
 def snapshot(disks=1):
@@ -194,4 +204,130 @@ async def test_wake_on_lan_persists_across_reload(hass):
             "button", "press", {"entity_id": wake}, blocking=True
         )
         assert [call.data["mac"] for call in calls] == expected
+        assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def test_power_switch_observed_state_and_commands(hass, probe):
+    """Power follows observed reachability, not commands or API readiness."""
+    entry = MockConfigEntry(
+        domain=DOMAIN, title="ReadyNAS Power Test",
+        data={"host": "power.test", "username": "admin", "password": "test",
+              CONF_WAKE_MAC_ADDRESSES: ["00:11:22:33:44:55"]},
+    )
+    entry.add_to_hass(hass)
+    with (
+        patch("custom_components.readynaslocal.ReadyNASAPI") as api_class,
+        patch("custom_components.readynaslocal.coordinator.monotonic", return_value=0) as clock,
+    ):
+        api = api_class.return_value
+        offline = ReadyNASAPIError("timeout", connection_failure=True)
+        backoff = ReadyNASAPIError("backoff", retry_backoff=True)
+        api.get_health_info = AsyncMock(side_effect=offline)
+        api.get_fan_mode = AsyncMock(return_value="balanced")
+        api.shutdown_nas = AsyncMock(return_value=True)
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+        coordinator = hass.data[DOMAIN][entry.entry_id]
+        for _ in range(20):
+            if coordinator.last_exception is not None:
+                break
+            await asyncio.sleep(0)
+        await hass.async_block_till_done()
+
+        registry = er.async_get(hass)
+        power = registry.async_get_entity_id(
+            "switch", DOMAIN, "readynas_power.test_power"
+        )
+        wake = registry.async_get_entity_id(
+            "button", DOMAIN, "readynas_power.test_wake_on_lan"
+        )
+        shutdown = registry.async_get_entity_id(
+            "button", DOMAIN, "readynas_power.test_shutdown"
+        )
+        assert power and wake and shutdown
+        assert hass.states.get(power).state == "unknown"
+        assert hass.states.get(power).attributes["icon"] == "mdi:power"
+        assert hass.states.get(wake).attributes["icon"] == "mdi:power-on"
+        assert hass.states.get(shutdown).attributes["icon"] == "mdi:power-off"
+
+        # A skipped API poll still probes ICMP. A short miss must not
+        # prematurely infer off.
+        clock.return_value = 30
+        api.get_health_info.side_effect = backoff
+        await coordinator.async_refresh()
+        assert hass.states.get(power).state == "unknown"
+        with pytest.raises(HomeAssistantError):
+            await hass.services.async_call(
+                "switch", "turn_off", {"entity_id": power}, blocking=True
+            )
+        api.shutdown_nas.assert_not_awaited()
+
+        clock.return_value = 90
+        api.get_health_info.side_effect = offline
+        await coordinator.async_refresh()
+        assert hass.states.get(power).state == "off"
+        assert hass.states.get(shutdown).state == "unavailable"
+
+        calls = async_mock_service(hass, "wake_on_lan", "send_magic_packet")
+        await hass.services.async_call(
+            "switch", "turn_on", {"entity_id": power}, blocking=True
+        )
+        assert [call.data["mac"] for call in calls] == ["00:11:22:33:44:55"]
+        assert hass.states.get(power).state == "off"
+
+        # The network comes up before the management API. Even during
+        # API backoff the Power switch must already show on.
+        probe.return_value = True
+        api.get_health_info.side_effect = backoff
+        await coordinator.async_refresh()
+        assert hass.states.get(power).state == "on"
+        assert hass.states.get(shutdown).state == "unavailable"
+        with pytest.raises(HomeAssistantError):
+            await hass.services.async_call(
+                "switch", "turn_off", {"entity_id": power}, blocking=True
+            )
+        api.shutdown_nas.assert_not_awaited()
+
+        api.get_health_info.side_effect = None
+        api.get_health_info.return_value = snapshot()
+        await coordinator.async_refresh()
+        assert hass.states.get(power).state == "on"
+        await hass.services.async_call(
+            "switch", "turn_on", {"entity_id": power}, blocking=True
+        )
+        assert len(calls) == 1
+        await hass.services.async_call(
+            "switch", "turn_off", {"entity_id": power}, blocking=True
+        )
+        api.shutdown_nas.assert_awaited_once()
+        assert hass.states.get(power).state == "on"
+
+        probe.return_value = False
+        clock.return_value = 100
+        api.get_health_info.side_effect = offline
+        await coordinator.async_refresh()
+        assert hass.states.get(power).state == "on"
+        clock.return_value = 130
+        await coordinator.async_refresh()
+        assert hass.states.get(power).state == "on"
+        clock.return_value = 161
+        await coordinator.async_refresh()
+        assert hass.states.get(power).state == "off"
+        await hass.services.async_call(
+            "switch", "turn_off", {"entity_id": power}, blocking=True
+        )
+        api.shutdown_nas.assert_awaited_once()
+
+        # Auth failure is not proof of power-off. A successful health
+        # response still establishes on even if the fan endpoint fails.
+        api.get_health_info.side_effect = ReadyNASAPIError(
+            "unauthorised", auth_failure=True
+        )
+        await coordinator.async_refresh()
+        assert hass.states.get(power).state == "unknown"
+        api.get_health_info.side_effect = None
+        api.get_fan_mode.side_effect = ReadyNASAPIError("fan unavailable")
+        await coordinator.async_refresh()
+        assert hass.states.get(power).state == "on"
+        assert not coordinator.last_update_success
         assert await hass.config_entries.async_unload(entry.entry_id)

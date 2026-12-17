@@ -20,9 +20,11 @@ AUTH_BACKOFF = 300
 class ReadyNASAPIError(Exception):
     """The NAS could not complete an API request."""
 
-    def __init__(self, message, *, auth_failure=False):
+    def __init__(self, message, *, auth_failure=False, connection_failure=False, retry_backoff=False):
         super().__init__(message)
         self.auth_failure = auth_failure
+        self.connection_failure = connection_failure
+        self.retry_backoff = retry_backoff
 
 
 class ReadyNASAPI:
@@ -101,7 +103,7 @@ class ReadyNASAPI:
         """
         async with self._request_lock:
             if time.monotonic() < self._retry_at:
-                raise ReadyNASAPIError("NAS temporarily unavailable (retry backoff)")
+                raise ReadyNASAPIError("NAS temporarily unavailable (retry backoff)", retry_backoff=True)
 
             # ReadyNAS is a local appliance and may be configured by IP address.
             # Retain cookies between requests, but close all sockets after each call.
@@ -156,7 +158,13 @@ class ReadyNASAPI:
                         self._retry_at = 0.0
                         return body
             except (aiohttp.ClientError, asyncio.TimeoutError) as err:
-                error = ReadyNASAPIError(f"Connection failed: {type(err).__name__}")
+                error = ReadyNASAPIError(
+                    f"Connection failed: {type(err).__name__}",
+                    connection_failure=(
+                        isinstance(err, (aiohttp.ClientConnectionError, asyncio.TimeoutError))
+                        and not isinstance(err, aiohttp.ClientSSLError)
+                    ),
+                )
                 self._record_failure(error)
                 raise error from err
             except ReadyNASAPIError as err:

@@ -18,7 +18,7 @@ jobs:
         with:
           python-version: "3.14"
       - run: python -m pip install "pytest-homeassistant==2026.11.1"
-      - name: Install native Wake-on-LAN integration requirements
+      - name: Install integration requirements
         run: |
           python - <<'PY'
           import json
@@ -29,6 +29,8 @@ jobs:
 
           manifest = Path(homeassistant.__file__).parent / "components/wake_on_lan/manifest.json"
           requirements = json.loads(manifest.read_text())["requirements"]
+          custom_manifest = Path("custom_components/readynaslocal/manifest.json")
+          requirements += json.loads(custom_manifest.read_text())["requirements"]
           subprocess.check_call([sys.executable, "-m", "pip", "install", *requirements])
           PY
       - run: python -m pytest -p no:respx -o asyncio_mode=auto -o asyncio_default_fixture_loop_scope=function -o pythonpath=. ha_tests -v
