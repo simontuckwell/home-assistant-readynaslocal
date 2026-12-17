@@ -359,6 +359,11 @@ class ReadyNASSensor(SensorEntity):
         )
 
 
+def _round_optional(value, places):
+    """Round a known value without fabricating missing measurements."""
+    return round(value, places) if value is not None else None
+
+
 class ReadyNASVolumeSensor(SensorEntity):
     """Representation of a ReadyNAS volume sensor."""
 
@@ -384,12 +389,10 @@ class ReadyNASVolumeSensor(SensorEntity):
         if not self.coordinator.data or "volumes" not in self.coordinator.data:
             return None
 
-        # Find the volume by name and return size in GiB
+        # Find the volume by name and return its health status
         for volume in self.coordinator.data["volumes"]:
             if volume["name"] == self._volume_name:
-                return volume[
-                    "health"
-                ]  # round(volume["capacity_gb"], 2)  # Return capacity in GiB
+                return volume["health"]
         return None
 
     @property
@@ -411,10 +414,11 @@ class ReadyNASVolumeSensor(SensorEntity):
         for volume in self.coordinator.data["volumes"]:
             if volume["name"] == self._volume_name:
                 return {
-                    "capacity_gb": round(volume["capacity_gb"], 2),
-                    "free_gb": round(volume["free_gb"], 2),
-                    "used_gb": round(volume["used_gb"], 2),
-                    "used_percentage": round(volume["used_percentage"], 1),
+                    "capacity_gb": _round_optional(volume.get("capacity_gb"), 2),
+                    "free_gb": _round_optional(volume.get("free_gb"), 2),
+                    "used_gb": _round_optional(volume.get("used_gb"), 2),
+                    "used_percentage": _round_optional(volume.get("used_percentage"), 1),
+                    "data_used_gb": _round_optional(volume.get("data_used_gb"), 2),
                     "raid_level": volume["raid_level"],
                     "encryption_enabled": volume["encryption_enabled"],
                     "auto_expand": volume["auto_expand"],
@@ -612,31 +616,12 @@ class ReadyNASVolumeMetricSensor(SensorEntity):
                 if value is None:
                     return None
 
-                # Handle percentage specifically
+                # API values already use decimal GB and true percentages.
+                # Keep native units stable for Home Assistant's statistics.
                 if self._metric == "used_percentage":
-                    converted = round(value / 1000, 1)
-                    _LOGGER.debug(f"Converting percentage {value} to {converted}%")
-                    return converted
-
-                # Handle data size metrics
-                if self._metric in ["used_gb", "free_gb", "capacity_gb"]:
-                    # Convert KB to GB if needed
-                    if self._metric == "used_gb":
-                        # Convert KB to GB
-                        value = value / (1024)  # KB to GB
-                        _LOGGER.debug(f"Converted KB to GB: {value}")
-
-                    # Now handle GB to TB conversion if needed
-                    if value >= 1000:  # If 1000GB or more, show as TB
-                        self._attr_native_unit_of_measurement = "TB"
-                        converted = round(value / 1024, 2)
-                        _LOGGER.debug(f"Converting {value}GB to {converted}TB")
-                        return converted
-                    else:
-                        self._attr_native_unit_of_measurement = "GB"
-                        converted = round(value, 2)
-                        _LOGGER.debug(f"Keeping in GB: {converted}")
-                        return converted
+                    return round(value, 1)
+                if self._metric in ("used_gb", "free_gb", "capacity_gb"):
+                    return round(value, 2)
 
                 return value
         return None

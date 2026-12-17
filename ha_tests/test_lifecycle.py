@@ -331,3 +331,72 @@ async def test_power_switch_observed_state_and_commands(hass, probe):
         assert hass.states.get(power).state == "on"
         assert not coordinator.last_update_success
         assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def test_volume_entities_and_low_space_agree(hass):
+    """Keep existing entity IDs, fixed GB units, and a consistent percentage."""
+    entry = MockConfigEntry(
+        domain=DOMAIN, title="ReadyNAS Storage Test",
+        data={"host": "storage.test", "username": "admin", "password": "test"},
+    )
+    entry.add_to_hass(hass)
+    with patch("custom_components.readynaslocal.ReadyNASAPI") as api_class:
+        api = api_class.return_value
+        data = snapshot()
+        data["volumes"][0].update(
+            capacity_gb=2000, free_gb=150, used_gb=1850,
+            used_percentage=92.5, data_used_gb=1800,
+        )
+        api.get_health_info = AsyncMock(return_value=data)
+        api.get_fan_mode = AsyncMock(return_value="balanced")
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        coordinator = hass.data[DOMAIN][entry.entry_id]
+        for _ in range(20):
+            if coordinator.last_update_success:
+                break
+            await asyncio.sleep(0)
+        await hass.async_block_till_done()
+        registry = er.async_get(hass)
+
+        def metric(key):
+            entity_id = registry.async_get_entity_id(
+                "sensor", DOMAIN, f"readynas_storage.test_volume_data_{key}"
+            )
+            assert entity_id
+            return hass.states.get(entity_id)
+
+        low = registry.async_get_entity_id(
+            "binary_sensor", DOMAIN, f"{entry.entry_id}_volume_low_space"
+        )
+        volume = registry.async_get_entity_id(
+            "sensor", DOMAIN, "readynas_storage.test_volume_data"
+        )
+        assert low and volume
+        for key, value in (("capacity_gb", 2000), ("free_gb", 150),
+                           ("used_gb", 1850)):
+            state = metric(key)
+            assert state.attributes["unit_of_measurement"] == "GB"
+            assert float(state.state) == value
+        assert float(metric("used_percentage").state) == 92.5
+        assert hass.states.get(low).state == "on"
+        assert hass.states.get(low).attributes["used_percentage"] == 92.5
+        assert hass.states.get(volume).attributes["used_gb"] == 1850
+        assert hass.states.get(volume).attributes["data_used_gb"] == 1800
+
+        for used, expected in [(90, "off"), (90.1, "on"), (None, "unknown")]:
+            data = snapshot()
+            data["volumes"][0].update(
+                capacity_gb=2000, free_gb=None if used is None else 2000*(1-used/100),
+                used_gb=None if used is None else 2000*used/100,
+                used_percentage=used,
+            )
+            api.get_health_info.return_value = data
+            await coordinator.async_refresh()
+            state = metric("used_percentage")
+            assert hass.states.get(low).state == expected
+            if used is None:
+                assert state.state == "unknown"
+                assert hass.states.get(volume).attributes["free_gb"] is None
+            else:
+                assert float(state.state) == used
+        assert await hass.config_entries.async_unload(entry.entry_id)

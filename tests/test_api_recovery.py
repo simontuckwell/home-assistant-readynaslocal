@@ -133,5 +133,58 @@ class TestAPIRecovery(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.api.csrf_token)
 
 
+class TestVolumeAccounting(unittest.IsolatedAsyncioTestCase):
+    async def parse(self, fields):
+        xml = "<root><Volume><Property_List><Volume_Name>data</Volume_Name>"
+        xml += "".join(f"<{key}>{value}</{key}>" for key, value in fields.items())
+        xml += "</Property_List></Volume></root>"
+        api = ReadyNASAPI("nas.test", "admin", "test")
+        return (await api.parse_volume_info(xml))[0]
+
+    async def test_consistent_decimal_units_and_occupancy(self):
+        volume = await self.parse({
+            "Capacity": 1_000_000_000, "Free": 100_000_000,
+            "DataUsedKB": 850_000_000,
+        })
+        self.assertAlmostEqual(volume["capacity_gb"], 1024)
+        self.assertAlmostEqual(volume["free_gb"], 102.4)
+        self.assertAlmostEqual(volume["used_gb"], 921.6)
+        self.assertAlmostEqual(volume["data_used_gb"], 870.4)
+        self.assertAlmostEqual(volume["used_percentage"], 90)
+        self.assertFalse(volume["encryption_enabled"])
+
+    async def test_near_full_volume_never_uses_data_counter_as_percentage(self):
+        volume = await self.parse({
+            "Capacity": 31_232_000_000, "Free": 84_620_000,
+            "DataUsedKB": 31_500_000_000,
+        })
+        self.assertAlmostEqual(volume["used_percentage"], 99.729059, places=4)
+        self.assertLessEqual(volume["used_percentage"], 100)
+        self.assertAlmostEqual(
+            volume["used_gb"] + volume["free_gb"], volume["capacity_gb"]
+        )
+
+    async def test_empty_and_full_volume(self):
+        for free, expected in [(1000, 0), (0, 100)]:
+            with self.subTest(free=free):
+                volume = await self.parse({"Capacity": 1000, "Free": free})
+                self.assertEqual(volume["used_percentage"], expected)
+                self.assertIsNone(volume["data_used_gb"])
+
+    async def test_missing_invalid_and_zero_capacity(self):
+        for fields in (
+            {"Capacity": 1000},
+            {"Capacity": 1000, "Free": 1100},
+            {"Capacity": 1000, "Free": -1},
+            {"Capacity": 1000, "Free": "NaN"},
+            {"Capacity": "bad", "Free": 0},
+            {"Capacity": "inf", "Free": 0},
+            {"Capacity": 0, "Free": 0},
+        ):
+            with self.subTest(fields=fields):
+                volume = await self.parse(fields)
+                self.assertIsNone(volume["used_percentage"])
+
+
 if __name__ == "__main__":
     unittest.main()
