@@ -8,7 +8,7 @@ from .const import DOMAIN
 from .coordinator import ReadyNASCoordinator
 from .pyreadynas import ReadyNASAPI
 
-PLATFORMS = [Platform.BUTTON, Platform.BINARY_SENSOR, Platform.SELECT, Platform.SENSOR]
+PLATFORMS = [Platform.BUTTON, Platform.BINARY_SENSOR, Platform.SELECT, Platform.SENSOR, Platform.SWITCH]
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
