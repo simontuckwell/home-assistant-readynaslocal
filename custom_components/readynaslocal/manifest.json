@@ -1,6 +1,7 @@
 {
   "domain": "readynaslocal",
   "name": "ReadyNAS",
+  "after_dependencies": ["http", "lovelace"],
   "codeowners": ["@jasonwragg"],
   "config_flow": true,
   "dependencies": ["wake_on_lan"],
